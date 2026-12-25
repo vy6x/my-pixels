@@ -1,0 +1,806 @@
+import { quantize, luminance, floodArea, completionOrder, serialize, deserialize } from './core.js';
+
+const $ = selector => document.querySelector(selector);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const rgb = c => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function show(screenId) {
+  for (const s of document.querySelectorAll('.screen')) s.classList.toggle('hidden', s.id !== screenId);
+}
+
+/* ================= Storage (IndexedDB, on this device only) ================= */
+
+const DB_NAME = 'my-pixels';
+const STORE = 'artworks';
+let dbPromise = null;
+
+function openDb() {
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: 'id' });
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onclose = () => { dbPromise = null; };
+        db.onversionchange = () => { db.close(); dbPromise = null; };
+        resolve(db);
+      };
+      request.onerror = () => reject(request.error);
+    });
+    dbPromise.catch(() => { dbPromise = null; });
+  }
+  return dbPromise;
+}
+
+// Retries once, because iOS can drop the database connection while the app is in the background.
+async function transact(mode, action, retry = true) {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, mode);
+      const request = action(tx.objectStore(STORE));
+      tx.oncomplete = () => resolve(request.result);
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  } catch (error) {
+    if (!retry) throw error;
+    dbPromise = null;
+    return transact(mode, action, false);
+  }
+}
+const dbAll = () => transact('readonly', s => s.getAll());
+const dbPut = art => transact('readwrite', s => s.put(art));
+const dbDelete = id => transact('readwrite', s => s.delete(id));
+
+/* ================= Shared drawing ================= */
+
+// One canvas pixel per cell. Unpainted cells show a faint grey version of the picture.
+function pictureCanvas(art, painted) {
+  const canvas = el('canvas');
+  canvas.width = art.w;
+  canvas.height = art.h;
+  const ctx = canvas.getContext('2d');
+  const image = ctx.createImageData(art.w, art.h);
+  for (let i = 0; i < art.cells.length; i++) {
+    const color = art.palette[art.cells[i]];
+    const grey = 205 + Math.round(luminance(color) * 45 / 255);
+    image.data.set(painted[i] ? [color[0], color[1], color[2], 255] : [grey, grey, grey, 255], i * 4);
+  }
+  ctx.putImageData(image, 0, 0);
+  return canvas;
+}
+
+function paintedFlags(art) {
+  const flags = new Uint8Array(art.cells.length);
+  for (const i of art.history) flags[i] = 1;
+  return flags;
+}
+
+function sizeCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { width: rect.width, height: rect.height, ctx };
+}
+
+function swatch(art, color, tag = 'button') {
+  const c = art.palette[color];
+  const node = el(tag, 'swatch' + (luminance(c) < 135 ? ' light-text' : ''));
+  node.style.backgroundColor = rgb(c);
+  node.append(el('span', '', String(color + 1)));
+  return node;
+}
+
+/* ================= Gallery ================= */
+
+async function openGallery() {
+  stopReplay();
+  game = null;
+  backupFile = null;
+  $('#btn-save-backup').classList.add('hidden');
+  show('gallery');
+  let list = [];
+  try {
+    list = await dbAll();
+  } catch {
+    alert('Could not open on-device storage. Private Browsing may be blocking it.');
+  }
+  list.sort((a, b) => b.updated - a.updated);
+  $('#empty').classList.toggle('hidden', list.length > 0);
+
+  $('#cards').replaceChildren(...list.map(art => {
+    const total = art.w * art.h;
+    const complete = art.history.length === total;
+    const card = el('div', 'card');
+    const thumb = pictureCanvas(art, paintedFlags(art));
+    const status = complete ? 'Completed' : `${Math.floor(art.history.length * 100 / total)}% done`;
+    const open = el('button', 'primary', complete ? 'Time-lapse' : 'Resume');
+    const remove = el('button', 'danger', 'Delete');
+    open.onclick = thumb.onclick = () => (complete ? openReplay(art) : openGame(art));
+    remove.onclick = async () => {
+      if (!confirm('Delete this picture and its time-lapse? This cannot be undone.')) return;
+      await dbDelete(art.id);
+      openGallery();
+    };
+    card.append(thumb, el('p', 'small', `${status} · ${art.w}×${art.h}`), open, remove);
+    return card;
+  }));
+}
+
+/* ================= New picture ================= */
+
+let photo = null;
+let photoUrl = null;
+let draft = null;
+let size = 80;
+
+function forgetPhoto() {
+  if (photoUrl) URL.revokeObjectURL(photoUrl);
+  photo = photoUrl = draft = null;
+  $('#create-options').classList.add('hidden');
+  $('#file-photo').value = '';
+}
+
+// Shrinks the photo to the grid size, averaging pixels so fine detail does not turn into noise.
+function samplePhoto(image, longSide) {
+  const iw = image.naturalWidth, ih = image.naturalHeight;
+  const w = iw >= ih ? longSide : Math.max(1, Math.round(longSide * iw / ih));
+  const h = iw >= ih ? Math.max(1, Math.round(longSide * ih / iw)) : longSide;
+  const block = 4;
+  const draw = (source, width, height) => {
+    const canvas = el('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#fff'; // transparent areas become white
+    ctx.fillRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, width, height);
+    return canvas;
+  };
+  const big = draw(image, w * block * 2, h * block * 2);
+  const small = draw(big, w * block, h * block);
+  const data = small.getContext('2d').getImageData(0, 0, small.width, small.height).data;
+  const out = new Uint8Array(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const sum = [0, 0, 0];
+      for (let by = 0; by < block; by++) {
+        for (let bx = 0; bx < block; bx++) {
+          const p = ((y * block + by) * small.width + x * block + bx) * 4;
+          sum[0] += data[p]; sum[1] += data[p + 1]; sum[2] += data[p + 2];
+        }
+      }
+      out.set(sum.map(v => Math.round(v / (block * block))), (y * w + x) * 3);
+    }
+  }
+  return { w, h, pixels: out };
+}
+
+function updatePreview() {
+  if (!photo) return;
+  const { w, h, pixels } = samplePhoto(photo, size);
+  const { palette, cells } = quantize(pixels, Number($('#colors').value));
+  draft = { w, h, palette, cells };
+  const picture = pictureCanvas(draft, new Uint8Array(w * h).fill(1));
+  const preview = $('#preview');
+  preview.width = w;
+  preview.height = h;
+  preview.getContext('2d').drawImage(picture, 0, 0);
+  $('#preview-info').textContent = `${w}×${h} = ${(w * h).toLocaleString('en')} squares, ${palette.length} colors`;
+  $('#create-options').classList.remove('hidden');
+}
+
+$('#btn-new').onclick = () => { forgetPhoto(); show('create'); };
+$('#create-back').onclick = () => { forgetPhoto(); openGallery(); };
+
+$('#file-photo').onchange = event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  forgetPhoto();
+  photoUrl = URL.createObjectURL(file);
+  const image = new Image();
+  image.onload = () => { photo = image; updatePreview(); };
+  image.onerror = () => alert('This picture could not be read. Try another one.');
+  image.src = photoUrl;
+};
+
+$('#sizes').onclick = event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  size = Number(button.dataset.size);
+  for (const b of $('#sizes').children) b.classList.toggle('on', b === button);
+  updatePreview();
+};
+$('#colors').oninput = () => { $('#colors-value').textContent = $('#colors').value; };
+$('#colors').onchange = updatePreview;
+
+$('#btn-start').onclick = async () => {
+  if (!draft) return;
+  const now = Date.now();
+  const art = { id: crypto.randomUUID(), created: now, updated: now, ...draft, history: new Uint32Array(0) };
+  try {
+    await dbPut(art);
+  } catch {
+    alert('Could not save on this device. Check free space and that Private Browsing is off.');
+    return;
+  }
+  forgetPhoto();
+  openGame(art);
+};
+
+/* ================= Coloring ================= */
+
+const board = $('#board');
+let game = null;
+let saveTimer = null;
+let toastTimer = null;
+let frame = 0;
+
+function toast(message) {
+  const node = $('#toast');
+  node.textContent = message;
+  node.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => node.classList.add('hidden'), 1800);
+}
+
+function openGame(art) {
+  const painted = paintedFlags(art);
+  const history = new Uint32Array(art.cells.length);
+  history.set(art.history);
+  const left = new Array(art.palette.length).fill(0);
+  art.cells.forEach((c, i) => { if (!painted[i]) left[c]++; });
+  game = {
+    art, painted, history, left,
+    done: art.history.length,
+    selected: Math.max(0, left.findIndex(n => n > 0)),
+    tool: 'brush',
+    dirty: false,
+    findFrom: 0,
+    view: { scale: 1, x: 0, y: 0 },
+    base: pictureCanvas(art, painted),
+  };
+  show('color');
+  buildPalette();
+  setTool('brush');
+  selectColor(game.selected);
+  updateStatus();
+  resizeBoard();
+  fitView();
+}
+
+/* ----- saving ----- */
+
+function saveNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  const current = game;
+  if (!current || !current.dirty) return Promise.resolve();
+  current.dirty = false;
+  current.art = { ...current.art, updated: Date.now(), history: current.history.slice(0, current.done) };
+  return dbPut(current.art).catch(() => {
+    current.dirty = true;
+    toast('Could not save. Check free space.');
+  });
+}
+
+function scheduleSave() {
+  if (!saveTimer) saveTimer = setTimeout(saveNow, 700);
+}
+
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveNow(); });
+window.addEventListener('pagehide', saveNow);
+
+/* ----- view ----- */
+
+let boardSize = { width: 0, height: 0, ctx: null };
+
+function resizeBoard() {
+  if (!game) return;
+  boardSize = sizeCanvas(board);
+  requestDraw();
+}
+
+function fitScale() {
+  return Math.min(boardSize.width / game.art.w, boardSize.height / game.art.h) * 0.96;
+}
+
+function fitView() {
+  const { view, art } = game;
+  view.scale = fitScale();
+  view.x = (boardSize.width - art.w * view.scale) / 2;
+  view.y = (boardSize.height - art.h * view.scale) / 2;
+  requestDraw();
+}
+
+// Keeps at least part of the picture on screen.
+function clampView() {
+  const { view, art } = game;
+  view.x = clamp(view.x, boardSize.width / 2 - art.w * view.scale, boardSize.width / 2);
+  view.y = clamp(view.y, boardSize.height / 2 - art.h * view.scale, boardSize.height / 2);
+}
+
+function zoomLimits() {
+  const fit = fitScale();
+  return [fit * 0.8, Math.max(48, fit * 3)];
+}
+
+function requestDraw() {
+  if (!frame) frame = requestAnimationFrame(draw);
+}
+
+function draw() {
+  frame = 0;
+  if (!game) return;
+  const { width, height, ctx } = boardSize;
+  const { art, painted, view, selected, base } = game;
+  const s = view.scale;
+  ctx.clearRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(base, view.x, view.y, art.w * s, art.h * s);
+
+  const x0 = Math.max(0, Math.floor(-view.x / s));
+  const y0 = Math.max(0, Math.floor(-view.y / s));
+  const x1 = Math.min(art.w - 1, Math.floor((width - view.x) / s));
+  const y1 = Math.min(art.h - 1, Math.floor((height - view.y) / s));
+  const detailed = s >= 11; // numbers are readable from this zoom level
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `${Math.min(18, s * 0.48)}px -apple-system, system-ui, sans-serif`;
+
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * art.w + x;
+      if (painted[i]) continue;
+      const mine = art.cells[i] === selected;
+      if (!detailed && !mine) continue;
+      const px = view.x + x * s, py = view.y + y * s;
+      ctx.fillStyle = mine ? (detailed ? '#bdb6dd' : '#8a80bd') : '#fdfdfc';
+      ctx.fillRect(px, py, s + 0.5, s + 0.5);
+      if (detailed) {
+        ctx.fillStyle = mine ? '#111' : '#77767e';
+        ctx.fillText(String(art.cells[i] + 1), px + s / 2, py + s / 2);
+      }
+    }
+  }
+
+  if (detailed) {
+    ctx.beginPath();
+    for (let x = x0; x <= x1 + 1; x++) {
+      ctx.moveTo(view.x + x * s, view.y + y0 * s);
+      ctx.lineTo(view.x + x * s, view.y + (y1 + 1) * s);
+    }
+    for (let y = y0; y <= y1 + 1; y++) {
+      ctx.moveTo(view.x + x0 * s, view.y + y * s);
+      ctx.lineTo(view.x + (x1 + 1) * s, view.y + y * s);
+    }
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+/* ----- palette, tools, status ----- */
+
+function buildPalette() {
+  $('#palette').replaceChildren(...game.art.palette.map((_, color) => {
+    const button = swatch(game.art, color);
+    button.append(el('small'));
+    button.onclick = () => selectColor(color);
+    return button;
+  }));
+}
+
+function selectColor(color) {
+  game.selected = color;
+  game.findFrom = 0;
+  [...$('#palette').children].forEach((b, i) => b.classList.toggle('on', i === color));
+  $('#palette').children[color].scrollIntoView({ inline: 'center', block: 'nearest' });
+  $('#btn-fill-all').textContent = `Fill all ${color + 1}`;
+  requestDraw();
+}
+
+function setTool(tool) {
+  game.tool = tool;
+  $('#tool-brush').classList.toggle('on', tool === 'brush');
+  $('#tool-bucket').classList.toggle('on', tool === 'bucket');
+  $('#btn-fill-all').classList.toggle('hidden', tool !== 'bucket');
+}
+
+function updateStatus() {
+  const total = game.art.cells.length;
+  $('#progress').textContent = `${Math.floor(game.done * 100 / total)}%`;
+  [...$('#palette').children].forEach((b, i) => {
+    b.querySelector('small').textContent = game.left[i] ? String(game.left[i]) : '✓';
+  });
+  $('#done-panel').classList.toggle('hidden', game.done < total);
+}
+
+/* ----- painting ----- */
+
+// Strict matching: only an unpainted cell carrying the selected number can be painted.
+function paint(i) {
+  const { art, painted, selected } = game;
+  if (i < 0 || painted[i] || art.cells[i] !== selected) return false;
+  painted[i] = 1;
+  game.history[game.done++] = i;
+  game.left[selected]--;
+  game.dirty = true;
+  const ctx = game.base.getContext('2d');
+  ctx.fillStyle = rgb(art.palette[selected]);
+  ctx.fillRect(i % art.w, Math.floor(i / art.w), 1, 1);
+  return true;
+}
+
+function paintMany(list) {
+  let count = 0;
+  for (const i of list) if (paint(i)) count++;
+  if (!count) return;
+  updateStatus();
+  scheduleSave();
+  requestDraw();
+}
+
+// Runs when a finger lifts: save, then move on if this number is finished.
+function finishAction() {
+  saveNow();
+  if (game.left[game.selected] === 0) {
+    const count = game.left.length;
+    for (let step = 1; step < count; step++) {
+      const next = (game.selected + step) % count;
+      if (game.left[next] > 0) { selectColor(next); break; }
+    }
+  }
+}
+
+function cellAt(point) {
+  const { view, art } = game;
+  const x = Math.floor((point.x - view.x) / view.scale);
+  const y = Math.floor((point.y - view.y) / view.scale);
+  return x >= 0 && y >= 0 && x < art.w && y < art.h ? y * art.w + x : -1;
+}
+
+// Paints every matching cell along the finger's path, so fast swipes leave no gaps.
+function paintLine(from, to) {
+  const steps = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / Math.max(1, game.view.scale / 4)));
+  const list = [];
+  for (let n = 0; n <= steps; n++) {
+    list.push(cellAt({ x: from.x + (to.x - from.x) * n / steps, y: from.y + (to.y - from.y) * n / steps }));
+  }
+  paintMany(list);
+}
+
+function bucketAt(point) {
+  const i = cellAt(point);
+  if (i < 0) return;
+  const { art, selected } = game;
+  if (art.cells[i] !== selected) {
+    toast(`That square is number ${art.cells[i] + 1}`);
+    return;
+  }
+  paintMany(floodArea(art.cells, art.w, art.h, i));
+  finishAction();
+}
+
+/* ----- touch: one finger paints, two fingers move and zoom ----- */
+
+const fingers = new Map();
+let gesture = null; // 'wait' | 'paint' | 'bucket' | 'pan' | 'pinch'
+let startPoint, lastPoint, pinch, holdTimer;
+
+function localPoint(event) {
+  const rect = board.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function pinchState() {
+  const [a, b] = [...fingers.values()];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) };
+}
+
+function startPainting() {
+  gesture = 'paint';
+  clearTimeout(holdTimer);
+  paintLine(startPoint, startPoint);
+  lastPoint = startPoint;
+}
+
+board.addEventListener('pointerdown', event => {
+  if (!game) return;
+  event.preventDefault();
+  try { board.setPointerCapture(event.pointerId); } catch { /* finger already lifted */ }
+  const point = localPoint(event);
+  fingers.set(event.pointerId, point);
+  clearTimeout(holdTimer);
+  if (fingers.size === 1) {
+    startPoint = lastPoint = point;
+    if (cellAt(point) < 0) gesture = 'pan';
+    else if (game.tool === 'bucket') gesture = 'bucket';
+    else {
+      // Short pause so that starting a two-finger zoom does not paint by accident.
+      gesture = 'wait';
+      holdTimer = setTimeout(() => { if (gesture === 'wait') startPainting(); }, 110);
+    }
+  } else {
+    if (gesture === 'paint') finishAction();
+    gesture = 'pinch';
+    pinch = pinchState();
+  }
+});
+
+board.addEventListener('pointermove', event => {
+  if (!game || !fingers.has(event.pointerId)) return;
+  const point = localPoint(event);
+  fingers.set(event.pointerId, point);
+  const moved = startPoint ? Math.hypot(point.x - startPoint.x, point.y - startPoint.y) : 0;
+  const { view } = game;
+
+  if (gesture === 'pinch') {
+    if (fingers.size < 2) return;
+    const now = pinchState();
+    const [low, high] = zoomLimits();
+    const k = clamp(view.scale * now.d / pinch.d, low, high) / view.scale;
+    view.x = now.x - (pinch.x - view.x) * k;
+    view.y = now.y - (pinch.y - view.y) * k;
+    view.scale *= k;
+    pinch = now;
+    clampView();
+    requestDraw();
+    return;
+  }
+  if (gesture === 'bucket' && moved > 10) gesture = 'pan';
+  if (gesture === 'wait' && moved > 6) startPainting();
+  if (gesture === 'paint') paintLine(lastPoint, point);
+  if (gesture === 'pan') {
+    view.x += point.x - lastPoint.x;
+    view.y += point.y - lastPoint.y;
+    clampView();
+    requestDraw();
+  }
+  lastPoint = point;
+});
+
+function release(event, cancelled) {
+  if (!game || !fingers.has(event.pointerId)) return;
+  if (!cancelled && fingers.size === 1) {
+    if (gesture === 'wait') startPainting(); // a simple tap
+    if (gesture === 'bucket') bucketAt(startPoint);
+  }
+  fingers.delete(event.pointerId);
+  if (gesture === 'pinch' && fingers.size >= 2) pinch = pinchState();
+  if (fingers.size === 0) {
+    clearTimeout(holdTimer);
+    if (gesture === 'paint') finishAction();
+    gesture = null;
+  }
+}
+board.addEventListener('pointerup', event => release(event, false));
+board.addEventListener('pointercancel', event => release(event, true));
+
+// Stops the iOS long-press magnifier over the picture.
+board.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
+
+// Stops Safari from zooming the whole page.
+document.addEventListener('gesturestart', event => event.preventDefault());
+
+$('#tool-brush').onclick = () => setTool('brush');
+$('#tool-bucket').onclick = () => setTool('bucket');
+$('#btn-fill-all').onclick = () => {
+  const list = [];
+  game.art.cells.forEach((c, i) => { if (c === game.selected) list.push(i); });
+  paintMany(list);
+  finishAction();
+};
+$('#btn-fit').onclick = fitView;
+$('#btn-find').onclick = () => {
+  const { art, painted, selected, view } = game;
+  const total = art.cells.length;
+  for (let n = 0; n < total; n++) {
+    const i = (game.findFrom + n) % total;
+    if (painted[i] || art.cells[i] !== selected) continue;
+    view.scale = Math.max(view.scale, 24);
+    view.x = boardSize.width / 2 - (i % art.w + 0.5) * view.scale;
+    view.y = boardSize.height / 2 - (Math.floor(i / art.w) + 0.5) * view.scale;
+    game.findFrom = i + 1;
+    requestDraw();
+    return;
+  }
+  toast('This number is finished');
+};
+$('#color-back').onclick = async () => { await saveNow(); openGallery(); };
+$('#btn-watch').onclick = async () => { await saveNow(); openReplay(game.art); };
+
+/* ================= Time-lapse ================= */
+
+const SPEEDS = [2, 4, 8, 16, 32, 64];
+const CELLS_PER_SECOND = 10; // the 1× rate
+let replay = null;
+
+function openReplay(art) {
+  stopReplay();
+  game = null;
+  show('replay');
+  const speed = SPEEDS.find(s => art.history.length / (CELLS_PER_SECOND * s) <= 30) || 64;
+  const order = completionOrder(art.cells, art.history, art.palette.length);
+  replay = {
+    art, order, speed,
+    position: 0, drawn: 0, playing: true, time: 0, frame: 0,
+    base: el('canvas'),
+    screen: sizeCanvas($('#replay-canvas')),
+  };
+  replay.base.width = art.w;
+  replay.base.height = art.h;
+  clearReplayPicture();
+  $('#seek').max = art.history.length;
+  $('#order').replaceChildren(...order.map(o => swatch(art, o.color, 'div')));
+  showSpeed();
+  $('#btn-play').textContent = 'Pause';
+  replay.frame = requestAnimationFrame(tick);
+}
+
+function stopReplay() {
+  if (replay) cancelAnimationFrame(replay.frame);
+  replay = null;
+}
+
+function clearReplayPicture() {
+  const ctx = replay.base.getContext('2d');
+  ctx.fillStyle = '#f4f3ef';
+  ctx.fillRect(0, 0, replay.art.w, replay.art.h);
+  replay.drawn = 0;
+}
+
+function renderReplay() {
+  const { art, base, screen, order } = replay;
+  const target = Math.floor(replay.position);
+  if (target < replay.drawn) clearReplayPicture();
+  const ctx = base.getContext('2d');
+  for (; replay.drawn < target; replay.drawn++) {
+    const i = art.history[replay.drawn];
+    ctx.fillStyle = rgb(art.palette[art.cells[i]]);
+    ctx.fillRect(i % art.w, Math.floor(i / art.w), 1, 1);
+  }
+  const scale = Math.min(screen.width / art.w, screen.height / art.h) * 0.96;
+  screen.ctx.clearRect(0, 0, screen.width, screen.height);
+  screen.ctx.imageSmoothingEnabled = false;
+  screen.ctx.drawImage(base, (screen.width - art.w * scale) / 2, (screen.height - art.h * scale) / 2, art.w * scale, art.h * scale);
+  $('#seek').value = target;
+  [...$('#order').children].forEach((node, n) => node.classList.toggle('reached', target >= order[n].at));
+}
+
+function tick(time) {
+  if (!replay) return;
+  const elapsed = replay.time ? Math.min(0.1, (time - replay.time) / 1000) : 0;
+  replay.time = time;
+  if (replay.playing) {
+    replay.position = Math.min(replay.art.history.length, replay.position + elapsed * CELLS_PER_SECOND * replay.speed);
+    if (replay.position >= replay.art.history.length) {
+      replay.playing = false;
+      $('#btn-play').textContent = 'Play';
+    }
+  }
+  renderReplay();
+  replay.frame = requestAnimationFrame(tick);
+}
+
+function restartReplay() {
+  replay.position = 0;
+  replay.playing = true;
+  $('#btn-play').textContent = 'Pause';
+}
+
+function showSpeed() {
+  for (const b of $('#speeds').children) b.classList.toggle('on', Number(b.dataset.speed) === replay.speed);
+}
+
+$('#speeds').replaceChildren(...SPEEDS.map(speed => {
+  const button = el('button', '', `${speed}×`);
+  button.dataset.speed = speed;
+  button.onclick = () => { replay.speed = speed; showSpeed(); };
+  return button;
+}));
+$('#btn-play').onclick = () => {
+  if (replay.position >= replay.art.history.length) return restartReplay();
+  replay.playing = !replay.playing;
+  $('#btn-play').textContent = replay.playing ? 'Pause' : 'Play';
+};
+$('#btn-restart').onclick = restartReplay;
+$('#seek').oninput = () => {
+  replay.position = Number($('#seek').value);
+  replay.playing = false;
+  $('#btn-play').textContent = 'Play';
+};
+$('#replay-back').onclick = openGallery;
+
+new ResizeObserver(() => {
+  if (game) resizeBoard();
+}).observe(board);
+new ResizeObserver(() => {
+  if (replay) replay.screen = sizeCanvas($('#replay-canvas'));
+}).observe($('#replay-canvas'));
+
+/* ================= Backup ================= */
+
+let backupFile = null;
+
+// Two taps: iOS only opens the share sheet directly from a fresh tap.
+$('#btn-export').onclick = async () => {
+  const list = await dbAll();
+  if (!list.length) return alert('There is nothing to export yet.');
+  const data = JSON.stringify({ app: 'my-pixels', version: 1, artworks: list.map(serialize) });
+  const day = new Date().toISOString().slice(0, 10);
+  backupFile = new File([data], `my-pixels-backup-${day}.json`, { type: 'application/json' });
+  $('#btn-save-backup').classList.remove('hidden');
+};
+
+function downloadFile(file) {
+  const link = el('a');
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+$('#btn-save-backup').onclick = async () => {
+  if (!backupFile) return;
+  if (navigator.canShare && navigator.canShare({ files: [backupFile] })) {
+    try {
+      await navigator.share({ files: [backupFile] });
+    } catch (error) {
+      if (error.name !== 'AbortError') downloadFile(backupFile);
+    }
+  } else {
+    downloadFile(backupFile);
+  }
+};
+
+$('#file-backup').onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.app !== 'my-pixels' || !Array.isArray(data.artworks)) throw new Error('Wrong file');
+    const incoming = data.artworks.map(deserialize); // check everything before saving anything
+    const current = new Map((await dbAll()).map(a => [a.id, a]));
+    let count = 0;
+    for (const art of incoming) {
+      const old = current.get(art.id);
+      if (old && old.updated >= art.updated) continue; // never replace newer progress
+      await dbPut(art);
+      count++;
+    }
+    await openGallery();
+    alert(`Imported ${count} picture${count === 1 ? '' : 's'}.`);
+  } catch {
+    alert('That file is not a valid backup.');
+  }
+};
+
+/* ================= Start ================= */
+
+const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+$('#install-hint').classList.toggle('hidden', installed);
+
+// Ask the browser not to clear this app's data.
+navigator.storage?.persist?.().catch(() => {});
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.ready.then(() => { $('#offline-note').textContent = 'Ready to work offline ✓'; });
+}
+
+openGallery();

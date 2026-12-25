@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Security policy: only this app's own files may load, and scripts may not connect anywhere. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="My Pixels">
+<meta name="theme-color" content="#f6f5f2">
+<title>My Pixels</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<section id="gallery" class="screen">
+  <header>
+    <h1>My Pixels</h1>
+    <button id="btn-new" class="primary">+ New</button>
+  </header>
+  <div class="scroll">
+    <p id="install-hint" class="notice hidden">Before you start: tap Share, then “Add to Home Screen”, and use the app from its icon. Pictures made here in Safari do not move to the icon.</p>
+    <p id="empty" class="notice hidden">No pictures yet. Tap “+ New” and choose a photo.</p>
+    <div id="cards"></div>
+    <div class="backup">
+      <button id="btn-export">Export backup</button>
+      <button id="btn-save-backup" class="primary hidden">Save backup file</button>
+      <label class="button">Import backup<input id="file-backup" type="file" accept=".json,application/json" class="vh"></label>
+      <p class="small">Your photos and progress stay on this device.</p>
+      <p id="offline-note" class="small"></p>
+    </div>
+  </div>
+</section>
+
+<section id="create" class="screen hidden">
+  <header>
+    <button id="create-back">‹ Back</button>
+    <h2>New picture</h2>
+    <span class="spacer"></span>
+  </header>
+  <div class="scroll">
+    <label class="button primary big">Choose photo<input id="file-photo" type="file" accept="image/*" class="vh"></label>
+    <div id="create-options" class="hidden">
+      <canvas id="preview"></canvas>
+      <p id="preview-info" class="small"></p>
+      <h3>Difficulty</h3>
+      <div id="sizes" class="segmented">
+        <button data-size="40">Easy</button>
+        <button data-size="80" class="on">Medium</button>
+        <button data-size="120">Hard</button>
+        <button data-size="160">Expert</button>
+      </div>
+      <h3>Colors: <span id="colors-value">20</span></h3>
+      <input id="colors" type="range" min="6" max="40" value="20">
+      <button id="btn-start" class="primary big">Start coloring</button>
+    </div>
+  </div>
+</section>
+
+<section id="color" class="screen hidden">
+  <header>
+    <button id="color-back">‹ Gallery</button>
+    <strong id="progress">0%</strong>
+    <span>
+      <button id="btn-find">Find</button>
+      <button id="btn-fit">Fit</button>
+    </span>
+  </header>
+  <div class="stage">
+    <canvas id="board"></canvas>
+    <div id="done-panel" class="panel hidden">
+      <strong>Finished!</strong>
+      <button id="btn-watch" class="primary">Watch time-lapse</button>
+    </div>
+    <p id="toast" class="hidden"></p>
+  </div>
+  <div class="tools">
+    <button id="tool-brush" class="on">Brush</button>
+    <button id="tool-bucket">Bucket</button>
+    <button id="btn-fill-all" class="hidden">Fill all</button>
+  </div>
+  <div id="palette"></div>
+</section>
+
+<section id="replay" class="screen hidden">
+  <header>
+    <button id="replay-back">‹ Gallery</button>
+    <h2>Time-lapse</h2>
+    <span class="spacer"></span>
+  </header>
+  <div class="stage"><canvas id="replay-canvas"></canvas></div>
+  <input id="seek" type="range" min="0" value="0" aria-label="Replay position">
+  <div class="tools">
+    <button id="btn-play">Pause</button>
+    <button id="btn-restart">Replay</button>
+  </div>
+  <div id="speeds" class="segmented"></div>
+  <p class="small">Colors in the order you finished them</p>
+  <div id="order"></div>
+</section>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
