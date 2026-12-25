@@ -21,11 +21,11 @@ function show(screenId) {
 const THEMES = {
   dark: {
     bar: '#121214', greyLow: 30, greyRange: 52, cell: '#1a1a1e', number: '#8b8a93',
-    mineCell: '#4a4470', mineFar: '#6e66a0', mineNumber: '#f0eefb', line: 'rgba(255, 255, 255, 0.1)', blank: '#18181b',
+    mineCell: '#4a4470', mineFar: [110, 102, 160], mineNumber: '#f0eefb', line: 'rgba(255, 255, 255, 0.1)', blank: '#18181b',
   },
   light: {
     bar: '#f6f5f2', greyLow: 205, greyRange: 45, cell: '#fdfdfc', number: '#77767e',
-    mineCell: '#bdb6dd', mineFar: '#8a80bd', mineNumber: '#111111', line: 'rgba(0, 0, 0, 0.14)', blank: '#f4f3ef',
+    mineCell: '#bdb6dd', mineFar: [138, 128, 189], mineNumber: '#111111', line: 'rgba(0, 0, 0, 0.14)', blank: '#f4f3ef',
   },
 };
 
@@ -112,8 +112,9 @@ const dbDelete = id => transact('readwrite', s => s.delete(id));
 
 /* ================= Shared drawing ================= */
 
-// One canvas pixel per cell. Unpainted cells show a faint grey version of the picture.
-function pictureCanvas(art, painted) {
+// One canvas pixel per cell. Unpainted cells show a faint grey version of the picture,
+// except those with the highlighted number.
+function pictureCanvas(art, painted, highlight = -1) {
   const canvas = el('canvas');
   canvas.width = art.w;
   canvas.height = art.h;
@@ -122,7 +123,8 @@ function pictureCanvas(art, painted) {
   for (let i = 0; i < art.cells.length; i++) {
     const color = art.palette[art.cells[i]];
     const grey = theme.greyLow + Math.round(luminance(color) * theme.greyRange / 255);
-    image.data.set(painted[i] ? [color[0], color[1], color[2], 255] : [grey, grey, grey, 255], i * 4);
+    const shown = painted[i] ? color : art.cells[i] === highlight ? theme.mineFar : [grey, grey, grey];
+    image.data.set([shown[0], shown[1], shown[2], 255], i * 4);
   }
   ctx.putImageData(image, 0, 0);
   return canvas;
@@ -413,23 +415,21 @@ function draw() {
   ctx.textBaseline = 'middle';
   ctx.font = `${Math.min(18, s * 0.48)}px -apple-system, system-ui, sans-serif`;
 
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const i = y * art.w + x;
-      if (painted[i]) continue;
-      const mine = art.cells[i] === selected;
-      if (!detailed && !mine) continue;
-      const px = view.x + x * s, py = view.y + y * s;
-      ctx.fillStyle = mine ? (detailed ? theme.mineCell : theme.mineFar) : theme.cell;
-      ctx.fillRect(px, py, s + 0.5, s + 0.5);
-      if (detailed) {
+  // Zoomed out, the base picture is enough. Zoomed in, only the visible cells are drawn.
+  if (detailed) {
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = y * art.w + x;
+        if (painted[i]) continue;
+        const mine = art.cells[i] === selected;
+        const px = view.x + x * s, py = view.y + y * s;
+        ctx.fillStyle = mine ? theme.mineCell : theme.cell;
+        ctx.fillRect(px, py, s + 0.5, s + 0.5);
         ctx.fillStyle = mine ? theme.mineNumber : theme.number;
         ctx.fillText(String(art.cells[i] + 1), px + s / 2, py + s / 2);
       }
     }
-  }
 
-  if (detailed) {
     ctx.beginPath();
     for (let x = x0; x <= x1 + 1; x++) {
       ctx.moveTo(view.x + x * s, view.y + y0 * s);
@@ -459,6 +459,7 @@ function buildPalette() {
 function selectColor(color) {
   game.selected = color;
   game.findFrom = 0;
+  game.base = pictureCanvas(game.art, game.painted, color);
   [...$('#palette').children].forEach((b, i) => b.classList.toggle('on', i === color));
   $('#palette').children[color].scrollIntoView({ inline: 'center', block: 'nearest' });
   $('#btn-fill-all').textContent = `Fill all ${color + 1}`;
@@ -695,7 +696,7 @@ $('#btn-watch').onclick = async () => { await saveNow(); openReplay(game.art); }
 
 /* ================= Time-lapse ================= */
 
-const SPEEDS = [2, 4, 8, 16, 32, 64];
+const SPEEDS = [2, 4, 8, 16, 32, 64, 128];
 const CELLS_PER_SECOND = 10; // the 1× rate
 let replay = null;
 
@@ -703,7 +704,7 @@ function openReplay(art) {
   stopReplay();
   game = null;
   show('replay');
-  const speed = SPEEDS.find(s => art.history.length / (CELLS_PER_SECOND * s) <= 30) || 64;
+  const speed = SPEEDS.find(s => art.history.length / (CELLS_PER_SECOND * s) <= 30) || SPEEDS[SPEEDS.length - 1];
   const order = completionOrder(art.cells, art.history, art.palette.length);
   replay = {
     art, order, speed,

@@ -1,6 +1,6 @@
 // Pure logic only: no screen, no network, no storage.
 
-export const MAX_SIDE = 200;
+export const MAX_SIDE = 256;
 export const MAX_COLORS = 64;
 
 /* ---------- Color quantization ---------- */
