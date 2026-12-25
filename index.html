@@ -9,7 +9,9 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="My Pixels">
-<meta name="theme-color" content="#f6f5f2">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#121214">
 <title>My Pixels</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
@@ -28,11 +30,16 @@
     <p id="empty" class="notice hidden">No pictures yet. Tap “+ New” and choose a photo.</p>
     <div id="cards"></div>
     <div class="backup">
+      <div class="settings">
+        <button id="btn-theme">Theme: Dark</button>
+        <button id="btn-haptics">Vibration: On</button>
+      </div>
       <button id="btn-export">Export backup</button>
       <button id="btn-save-backup" class="primary hidden">Save backup file</button>
       <label class="button">Import backup<input id="file-backup" type="file" accept=".json,application/json" class="vh"></label>
       <p class="small">Your photos and progress stay on this device.</p>
       <p id="offline-note" class="small"></p>
+      <p class="small">Version 2</p>
     </div>
   </div>
 </section>

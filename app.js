@@ -15,6 +15,57 @@ function show(screenId) {
   for (const s of document.querySelectorAll('.screen')) s.classList.toggle('hidden', s.id !== screenId);
 }
 
+/* ================= Settings: theme and vibration ================= */
+
+// Colors used on the drawing canvases; the rest of the interface is styled in style.css.
+const THEMES = {
+  dark: {
+    bar: '#121214', greyLow: 30, greyRange: 52, cell: '#1a1a1e', number: '#8b8a93',
+    mineCell: '#4a4470', mineFar: '#6e66a0', mineNumber: '#f0eefb', line: 'rgba(255, 255, 255, 0.1)', blank: '#18181b',
+  },
+  light: {
+    bar: '#f6f5f2', greyLow: 205, greyRange: 45, cell: '#fdfdfc', number: '#77767e',
+    mineCell: '#bdb6dd', mineFar: '#8a80bd', mineNumber: '#111111', line: 'rgba(0, 0, 0, 0.14)', blank: '#f4f3ef',
+  },
+};
+
+// Only these two small preferences use localStorage; pictures are in IndexedDB.
+function readSetting(key, fallback) {
+  try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
+}
+function writeSetting(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* keep it for this session only */ }
+}
+
+let themeName = readSetting('my-pixels-theme', 'dark') === 'light' ? 'light' : 'dark';
+let theme = THEMES[themeName];
+let hapticsOn = readSetting('my-pixels-haptics', 'on') !== 'off';
+
+function applyTheme() {
+  theme = THEMES[themeName];
+  document.documentElement.classList.toggle('light', themeName === 'light');
+  $('meta[name="theme-color"]').content = theme.bar;
+  $('#btn-theme').textContent = `Theme: ${themeName === 'light' ? 'Light' : 'Dark'}`;
+}
+
+// iOS has no vibration function for web pages. On iOS 18 to 26.4, toggling a hidden
+// system switch during a tap gives a small tick. Elsewhere this silently does nothing.
+const hapticSwitch = el('label', 'haptic');
+const hapticInput = el('input');
+hapticInput.type = 'checkbox';
+hapticInput.setAttribute('switch', '');
+hapticSwitch.setAttribute('aria-hidden', 'true');
+hapticSwitch.append(hapticInput);
+document.body.append(hapticSwitch);
+
+function buzz(times = 1) {
+  if (!hapticsOn) return;
+  hapticSwitch.click();
+  for (let n = 1; n < times; n++) setTimeout(() => hapticSwitch.click(), n * 130);
+}
+
+let pendingBuzz = 0; // ticks waiting for the finger to lift
+
 /* ================= Storage (IndexedDB, on this device only) ================= */
 
 const DB_NAME = 'my-pixels';
@@ -70,7 +121,7 @@ function pictureCanvas(art, painted) {
   const image = ctx.createImageData(art.w, art.h);
   for (let i = 0; i < art.cells.length; i++) {
     const color = art.palette[art.cells[i]];
-    const grey = 205 + Math.round(luminance(color) * 45 / 255);
+    const grey = theme.greyLow + Math.round(luminance(color) * theme.greyRange / 255);
     image.data.set(painted[i] ? [color[0], color[1], color[2], 255] : [grey, grey, grey, 255], i * 4);
   }
   ctx.putImageData(image, 0, 0);
@@ -268,6 +319,7 @@ function openGame(art) {
     selected: Math.max(0, left.findIndex(n => n > 0)),
     tool: 'brush',
     dirty: false,
+    fresh: 0, // squares painted since the last tick
     findFrom: 0,
     view: { scale: 1, x: 0, y: 0 },
     base: pictureCanvas(art, painted),
@@ -368,10 +420,10 @@ function draw() {
       const mine = art.cells[i] === selected;
       if (!detailed && !mine) continue;
       const px = view.x + x * s, py = view.y + y * s;
-      ctx.fillStyle = mine ? (detailed ? '#bdb6dd' : '#8a80bd') : '#fdfdfc';
+      ctx.fillStyle = mine ? (detailed ? theme.mineCell : theme.mineFar) : theme.cell;
       ctx.fillRect(px, py, s + 0.5, s + 0.5);
       if (detailed) {
-        ctx.fillStyle = mine ? '#111' : '#77767e';
+        ctx.fillStyle = mine ? theme.mineNumber : theme.number;
         ctx.fillText(String(art.cells[i] + 1), px + s / 2, py + s / 2);
       }
     }
@@ -387,7 +439,7 @@ function draw() {
       ctx.moveTo(view.x + x0 * s, view.y + y * s);
       ctx.lineTo(view.x + (x1 + 1) * s, view.y + y * s);
     }
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.14)';
+    ctx.strokeStyle = theme.line;
     ctx.lineWidth = 1;
     ctx.stroke();
   }
@@ -449,6 +501,7 @@ function paintMany(list) {
   let count = 0;
   for (const i of list) if (paint(i)) count++;
   if (!count) return;
+  game.fresh += count;
   updateStatus();
   scheduleSave();
   requestDraw();
@@ -457,6 +510,11 @@ function paintMany(list) {
 // Runs when a finger lifts: save, then move on if this number is finished.
 function finishAction() {
   saveNow();
+  if (game.fresh) {
+    // one tick for painting, two for finishing a number, three for finishing the picture
+    pendingBuzz = game.done === game.art.cells.length ? 3 : game.left[game.selected] === 0 ? 2 : 1;
+    game.fresh = 0;
+  }
   if (game.left[game.selected] === 0) {
     const count = game.left.length;
     for (let step = 1; step < count; step++) {
@@ -590,6 +648,18 @@ function release(event, cancelled) {
 board.addEventListener('pointerup', event => release(event, false));
 board.addEventListener('pointercancel', event => release(event, true));
 
+// iOS only allows the tick from a real tap, so it happens as the finger lifts.
+board.addEventListener('touchend', () => {
+  if (pendingBuzz) buzz(pendingBuzz);
+  pendingBuzz = 0;
+});
+
+document.addEventListener('click', event => {
+  if (!event.target.closest('button')) return;
+  buzz(pendingBuzz || 1);
+  pendingBuzz = 0;
+});
+
 // Stops the iOS long-press magnifier over the picture.
 board.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
 
@@ -658,7 +728,7 @@ function stopReplay() {
 
 function clearReplayPicture() {
   const ctx = replay.base.getContext('2d');
-  ctx.fillStyle = '#f4f3ef';
+  ctx.fillStyle = theme.blank;
   ctx.fillRect(0, 0, replay.art.w, replay.art.h);
   replay.drawn = 0;
 }
@@ -791,6 +861,23 @@ $('#file-backup').onchange = async event => {
 };
 
 /* ================= Start ================= */
+
+$('#btn-theme').onclick = () => {
+  themeName = themeName === 'dark' ? 'light' : 'dark';
+  writeSetting('my-pixels-theme', themeName);
+  applyTheme();
+  openGallery(); // redraw the thumbnails
+};
+
+const showHaptics = () => { $('#btn-haptics').textContent = `Vibration: ${hapticsOn ? 'On' : 'Off'}`; };
+$('#btn-haptics').onclick = () => {
+  hapticsOn = !hapticsOn;
+  writeSetting('my-pixels-haptics', hapticsOn ? 'on' : 'off');
+  showHaptics();
+};
+
+applyTheme();
+showHaptics();
 
 const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 $('#install-hint').classList.toggle('hidden', installed);
