@@ -560,8 +560,8 @@ const fingers = new Map();
 let gesture = null; // 'wait' | 'paint' | 'bucket' | 'pan' | 'pinch'
 let startPoint, lastPoint, pinch, holdTimer;
 
-function localPoint(event) {
-  const rect = board.getBoundingClientRect();
+function localPoint(event, canvas = board) {
+  const rect = canvas.getBoundingClientRect();
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 
@@ -711,7 +711,10 @@ function openReplay(art) {
     position: 0, drawn: 0, playing: true, time: 0, frame: 0,
     base: el('canvas'),
     screen: sizeCanvas($('#replay-canvas')),
+    view: { zoom: 1, cx: art.w / 2, cy: art.h / 2 }, // cx, cy: the picture point at the screen's center
+    anim: null,
   };
+  replayFingers.clear();
   replay.base.width = art.w;
   replay.base.height = art.h;
   clearReplayPicture();
@@ -744,10 +747,10 @@ function renderReplay() {
     ctx.fillStyle = rgb(art.palette[art.cells[i]]);
     ctx.fillRect(i % art.w, Math.floor(i / art.w), 1, 1);
   }
-  const scale = Math.min(screen.width / art.w, screen.height / art.h) * 0.96;
+  const { scale, x, y } = replayLayout();
   screen.ctx.clearRect(0, 0, screen.width, screen.height);
   screen.ctx.imageSmoothingEnabled = false;
-  screen.ctx.drawImage(base, (screen.width - art.w * scale) / 2, (screen.height - art.h * scale) / 2, art.w * scale, art.h * scale);
+  screen.ctx.drawImage(base, x, y, art.w * scale, art.h * scale);
   $('#seek').value = target;
   [...$('#order').children].forEach((node, n) => node.classList.toggle('reached', target >= order[n].at));
 }
@@ -763,9 +766,94 @@ function tick(time) {
       $('#btn-play').textContent = 'Play';
     }
   }
+  animateReplayView(time);
   renderReplay();
   replay.frame = requestAnimationFrame(tick);
 }
+
+/* ----- zooming the time-lapse, while it plays or while paused ----- */
+
+const FIT_MILLISECONDS = 450;
+const replayCanvas = $('#replay-canvas');
+const replayFingers = new Map();
+
+function replayLayout() {
+  const { art, screen, view } = replay;
+  const fit = Math.min(screen.width / art.w, screen.height / art.h) * 0.96;
+  const scale = fit * view.zoom;
+  return { fit, scale, x: screen.width / 2 - view.cx * scale, y: screen.height / 2 - view.cy * scale };
+}
+
+// Centered while the picture is smaller than the screen; no empty gaps once it is larger.
+function clampReplayView() {
+  const { art, screen, view } = replay;
+  const { scale } = replayLayout();
+  const hold = (center, length, room) => {
+    const half = room / (2 * scale);
+    return length <= half * 2 ? length / 2 : clamp(center, half, length - half);
+  };
+  view.cx = hold(view.cx, art.w, screen.width);
+  view.cy = hold(view.cy, art.h, screen.height);
+}
+
+// Moves the point under `from` to `to`, zooming by `factor`.
+function moveReplayView(from, to, factor) {
+  const { screen, view } = replay;
+  const { fit, scale } = replayLayout();
+  const px = view.cx + (from.x - screen.width / 2) / scale;
+  const py = view.cy + (from.y - screen.height / 2) / scale;
+  view.zoom = clamp(view.zoom * factor, 1, Math.max(3, 48 / fit));
+  view.cx = px - (to.x - screen.width / 2) / (fit * view.zoom);
+  view.cy = py - (to.y - screen.height / 2) / (fit * view.zoom);
+  clampReplayView();
+}
+
+// Glides back to the normal place and size without stopping the time-lapse.
+function fitReplay() {
+  const { art, screen } = replay;
+  const from = replayLayout();
+  const to = { scale: from.fit, x: (screen.width - art.w * from.fit) / 2, y: (screen.height - art.h * from.fit) / 2 };
+  replay.anim = { start: performance.now(), from, to };
+}
+
+function animateReplayView(time) {
+  const { anim, view, screen } = replay;
+  if (!anim) return;
+  const t = clamp((time - anim.start) / FIT_MILLISECONDS, 0, 1);
+  const eased = 1 - (1 - t) ** 3;
+  const mix = key => anim.from[key] + (anim.to[key] - anim.from[key]) * eased;
+  const scale = mix('scale');
+  view.zoom = scale / anim.to.scale;
+  view.cx = (screen.width / 2 - mix('x')) / scale;
+  view.cy = (screen.height / 2 - mix('y')) / scale;
+  if (t === 1) replay.anim = null;
+}
+
+// The point between the first two fingers (or the only finger) and how far apart they are.
+function replayTouch() {
+  const [a, b = a] = [...replayFingers.values()];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) };
+}
+
+replayCanvas.addEventListener('pointerdown', event => {
+  if (!replay) return;
+  event.preventDefault();
+  try { replayCanvas.setPointerCapture(event.pointerId); } catch { /* finger already lifted */ }
+  if (event.isPrimary) replayFingers.clear();
+  replayFingers.set(event.pointerId, localPoint(event, replayCanvas));
+  replay.anim = null;
+});
+replayCanvas.addEventListener('pointermove', event => {
+  if (!replay || !replayFingers.has(event.pointerId)) return;
+  const before = replayTouch();
+  replayFingers.set(event.pointerId, localPoint(event, replayCanvas));
+  const after = replayTouch();
+  moveReplayView(before, after, before.d && after.d ? after.d / before.d : 1);
+});
+for (const type of ['pointerup', 'pointercancel']) {
+  replayCanvas.addEventListener(type, event => replayFingers.delete(event.pointerId));
+}
+replayCanvas.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
 
 function restartReplay() {
   replay.position = 0;
@@ -789,6 +877,7 @@ $('#btn-play').onclick = () => {
   $('#btn-play').textContent = replay.playing ? 'Pause' : 'Play';
 };
 $('#btn-restart').onclick = restartReplay;
+$('#btn-replay-fit').onclick = fitReplay;
 $('#seek').oninput = () => {
   replay.position = Number($('#seek').value);
   replay.playing = false;

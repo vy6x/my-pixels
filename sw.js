@@ -1,6 +1,6 @@
 // Keeps a copy of the app's own files on the device so it works offline.
 // Change VERSION whenever any file changes.
-const VERSION = 'my-pixels-v3';
+const VERSION = 'my-pixels-v4';
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'core.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png',
