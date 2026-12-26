@@ -40,6 +40,7 @@ function writeSetting(key, value) {
 let themeName = readSetting('my-pixels-theme', 'dark') === 'light' ? 'light' : 'dark';
 let theme = THEMES[themeName];
 let hapticsOn = readSetting('my-pixels-haptics', 'on') !== 'off';
+let brushSize = clamp(Math.round(Number(readSetting('my-pixels-brush', '1'))) || 1, 1, 5);
 
 function applyTheme() {
   theme = THEMES[themeName];
@@ -328,6 +329,9 @@ function openGame(art) {
   };
   show('color');
   buildPalette();
+  closeBrushMenu();
+  showBrushSize();
+  lastBrushTap = 0;
   setTool('brush');
   selectColor(game.selected);
   updateStatus();
@@ -482,6 +486,41 @@ function updateStatus() {
   $('#done-panel').classList.toggle('hidden', game.done < total);
 }
 
+/* ----- brush size: double tap the Brush button ----- */
+
+const BRUSH_SIZES = [1, 2, 3, 4, 5];
+const DOUBLE_TAP_MILLISECONDS = 400;
+const brushMenu = $('#brush-menu');
+let lastBrushTap = 0;
+
+const brushMenuOpen = () => !brushMenu.classList.contains('hidden');
+const closeBrushMenu = () => brushMenu.classList.add('hidden');
+
+function showBrushSize() {
+  $('#tool-brush').textContent = brushSize > 1 ? `Brush ${brushSize}×${brushSize}` : 'Brush';
+  for (const b of brushMenu.children) b.classList.toggle('on', Number(b.dataset.size) === brushSize);
+}
+
+brushMenu.replaceChildren(...BRUSH_SIZES.map(size => {
+  const button = el('button');
+  button.dataset.size = size;
+  const square = el('i');
+  square.style.width = square.style.height = `${size * 4 + 2}px`;
+  button.append(square, el('span', '', `${size}×${size}`));
+  button.onclick = () => {
+    brushSize = size;
+    writeSetting('my-pixels-brush', String(size));
+    showBrushSize();
+    closeBrushMenu();
+  };
+  return button;
+}));
+
+// A touch anywhere else closes the menu. The picture handles its own touches further down.
+document.addEventListener('pointerdown', event => {
+  if (!event.target.closest('#brush-menu, #tool-brush, #board')) closeBrushMenu();
+}, true);
+
 /* ----- painting ----- */
 
 // Strict matching: only an unpainted cell carrying the selected number can be painted.
@@ -532,12 +571,24 @@ function cellAt(point) {
   return x >= 0 && y >= 0 && x < art.w && y < art.h ? y * art.w + x : -1;
 }
 
+// The cells under the brush: a square of brushSize × brushSize around the finger.
+function brushCells(point) {
+  const { view, art } = game;
+  const left = Math.floor((point.x - view.x) / view.scale - (brushSize - 1) / 2);
+  const top = Math.floor((point.y - view.y) / view.scale - (brushSize - 1) / 2);
+  const cells = [];
+  for (let y = Math.max(0, top); y < Math.min(art.h, top + brushSize); y++) {
+    for (let x = Math.max(0, left); x < Math.min(art.w, left + brushSize); x++) cells.push(y * art.w + x);
+  }
+  return cells;
+}
+
 // Paints every matching cell along the finger's path, so fast swipes leave no gaps.
 function paintLine(from, to) {
   const steps = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / Math.max(1, game.view.scale / 4)));
   const list = [];
   for (let n = 0; n <= steps; n++) {
-    list.push(cellAt({ x: from.x + (to.x - from.x) * n / steps, y: from.y + (to.y - from.y) * n / steps }));
+    list.push(...brushCells({ x: from.x + (to.x - from.x) * n / steps, y: from.y + (to.y - from.y) * n / steps }));
   }
   paintMany(list);
 }
@@ -586,7 +637,10 @@ board.addEventListener('pointerdown', event => {
   clearTimeout(holdTimer);
   if (fingers.size === 1) {
     startPoint = lastPoint = point;
-    if (cellAt(point) < 0) gesture = 'pan';
+    if (brushMenuOpen()) {
+      closeBrushMenu();
+      gesture = 'dismiss'; // no painting, so nothing is colored by accident
+    } else if (cellAt(point) < 0) gesture = 'pan';
     else if (game.tool === 'bucket') gesture = 'bucket';
     else {
       // Short pause so that starting a two-finger zoom does not paint by accident.
@@ -667,7 +721,13 @@ board.addEventListener('touchstart', event => event.preventDefault(), { passive:
 // Stops Safari from zooming the whole page.
 document.addEventListener('gesturestart', event => event.preventDefault());
 
-$('#tool-brush').onclick = () => setTool('brush');
+$('#tool-brush').onclick = event => {
+  setTool('brush');
+  const double = event.timeStamp - lastBrushTap < DOUBLE_TAP_MILLISECONDS;
+  lastBrushTap = double ? 0 : event.timeStamp;
+  if (brushMenuOpen()) closeBrushMenu();
+  else if (double) brushMenu.classList.remove('hidden');
+};
 $('#tool-bucket').onclick = () => setTool('bucket');
 $('#btn-fill-all').onclick = () => {
   const list = [];
