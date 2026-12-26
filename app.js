@@ -40,7 +40,9 @@ function writeSetting(key, value) {
 let themeName = readSetting('my-pixels-theme', 'dark') === 'light' ? 'light' : 'dark';
 let theme = THEMES[themeName];
 let hapticsOn = readSetting('my-pixels-haptics', 'on') !== 'off';
-let brushSize = clamp(Math.round(Number(readSetting('my-pixels-brush', '1'))) || 1, 1, 5);
+const BRUSH_SIZES = [1, 3, 5]; // odd sizes only, so the brush is always centered on the finger
+let brushSize = Number(readSetting('my-pixels-brush', '1'));
+if (!BRUSH_SIZES.includes(brushSize)) brushSize = 1;
 
 function applyTheme() {
   theme = THEMES[themeName];
@@ -488,7 +490,6 @@ function updateStatus() {
 
 /* ----- brush size: double tap the Brush button ----- */
 
-const BRUSH_SIZES = [1, 2, 3, 4, 5];
 const DOUBLE_TAP_MILLISECONDS = 400;
 const brushMenu = $('#brush-menu');
 let lastBrushTap = 0;
