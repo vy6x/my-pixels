@@ -44,6 +44,17 @@ const BRUSH_SIZES = [1, 3, 5]; // odd sizes only, so the brush is always centere
 let brushSize = Number(readSetting('my-pixels-brush', '1'));
 if (!BRUSH_SIZES.includes(brushSize)) brushSize = 1;
 
+const HIGHLIGHT_NAMES = { purple: 'Purple', red: 'Red', green: 'Green' };
+let highlightName = readSetting('my-pixels-highlight', 'purple');
+if (!Object.hasOwn(HIGHLIGHT_NAMES, highlightName)) highlightName = 'purple';
+
+// The colors that mark empty squares of the selected number.
+function highlightColors(name = highlightName) {
+  if (name === 'red') return { near: '#ff2d2d', far: [255, 45, 45], number: '#ffffff' };
+  if (name === 'green') return { near: '#28ff6e', far: [40, 255, 110], number: '#000000' };
+  return { near: theme.mineCell, far: theme.mineFar, number: theme.mineNumber };
+}
+
 function applyTheme() {
   theme = THEMES[themeName];
   document.documentElement.classList.toggle('light', themeName === 'light');
@@ -126,7 +137,7 @@ function pictureCanvas(art, painted, highlight = -1) {
   for (let i = 0; i < art.cells.length; i++) {
     const color = art.palette[art.cells[i]];
     const grey = theme.greyLow + Math.round(luminance(color) * theme.greyRange / 255);
-    const shown = painted[i] ? color : art.cells[i] === highlight ? theme.mineFar : [grey, grey, grey];
+    const shown = painted[i] ? color : art.cells[i] === highlight ? highlightColors().far : [grey, grey, grey];
     image.data.set([shown[0], shown[1], shown[2], 255], i * 4);
   }
   ctx.putImageData(image, 0, 0);
@@ -332,6 +343,8 @@ function openGame(art) {
   show('color');
   buildPalette();
   closeBrushMenu();
+  closeHighlightMenu();
+  showHighlight();
   showBrushSize();
   lastBrushTap = 0;
   setTool('brush');
@@ -397,6 +410,8 @@ function zoomLimits() {
   return [fit * 0.8, Math.max(48, fit * 3)];
 }
 
+const RING_LIMIT = 20;
+
 function requestDraw() {
   if (!frame) frame = requestAnimationFrame(draw);
 }
@@ -416,6 +431,7 @@ function draw() {
   const x1 = Math.min(art.w - 1, Math.floor((width - view.x) / s));
   const y1 = Math.min(art.h - 1, Math.floor((height - view.y) / s));
   const detailed = s >= 11; // numbers are readable from this zoom level
+  const mark = highlightColors();
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -429,9 +445,9 @@ function draw() {
         if (painted[i]) continue;
         const mine = art.cells[i] === selected;
         const px = view.x + x * s, py = view.y + y * s;
-        ctx.fillStyle = mine ? theme.mineCell : theme.cell;
+        ctx.fillStyle = mine ? mark.near : theme.cell;
         ctx.fillRect(px, py, s + 0.5, s + 0.5);
-        ctx.fillStyle = mine ? theme.mineNumber : theme.number;
+        ctx.fillStyle = mine ? mark.number : theme.number;
         ctx.fillText(String(art.cells[i] + 1), px + s / 2, py + s / 2);
       }
     }
@@ -448,6 +464,21 @@ function draw() {
     ctx.strokeStyle = theme.line;
     ctx.lineWidth = 1;
     ctx.stroke();
+  }
+
+  // Bright modes only: ring the last few squares so they stand out even when zoomed far out.
+  if (!detailed && highlightName !== 'purple' && game.left[selected] <= RING_LIMIT) {
+    for (let i = 0; i < art.cells.length; i++) {
+      if (painted[i] || art.cells[i] !== selected) continue;
+      ctx.beginPath();
+      ctx.arc(view.x + (i % art.w + 0.5) * s, view.y + (Math.floor(i / art.w) + 0.5) * s, Math.max(11, s * 1.2), 0, Math.PI * 2);
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.stroke();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = mark.near;
+      ctx.stroke();
+    }
   }
 }
 
@@ -517,9 +548,61 @@ brushMenu.replaceChildren(...BRUSH_SIZES.map(size => {
   return button;
 }));
 
-// A touch anywhere else closes the menu. The picture handles its own touches further down.
+/* ----- highlight color: hold the Find button ----- */
+
+const HOLD_MILLISECONDS = 450;
+const highlightMenu = $('#highlight-menu');
+const findButton = $('#btn-find');
+let holdFindTimer = null;
+let findHeld = false;
+
+const highlightMenuOpen = () => !highlightMenu.classList.contains('hidden');
+const closeHighlightMenu = () => highlightMenu.classList.add('hidden');
+
+function showHighlight() {
+  for (const b of highlightMenu.children) {
+    b.classList.toggle('on', b.dataset.name === highlightName);
+    b.querySelector('i').style.backgroundColor = rgb(highlightColors(b.dataset.name).far);
+  }
+  findButton.style.borderColor = highlightName === 'purple' ? '' : highlightColors().near;
+}
+
+highlightMenu.replaceChildren(...Object.entries(HIGHLIGHT_NAMES).map(([name, label]) => {
+  const button = el('button');
+  button.dataset.name = name;
+  button.append(el('i'), el('span', '', label));
+  button.onclick = () => {
+    highlightName = name;
+    writeSetting('my-pixels-highlight', name);
+    showHighlight();
+    closeHighlightMenu();
+    if (!game) return;
+    game.base = pictureCanvas(game.art, game.painted, game.selected);
+    requestDraw();
+  };
+  return button;
+}));
+
+findButton.addEventListener('pointerdown', () => {
+  findHeld = false;
+  clearTimeout(holdFindTimer);
+  holdFindTimer = setTimeout(() => {
+    findHeld = true;
+    closeBrushMenu();
+    showHighlight();
+    highlightMenu.classList.remove('hidden');
+  }, HOLD_MILLISECONDS);
+});
+for (const type of ['pointerup', 'pointercancel', 'pointerleave']) {
+  findButton.addEventListener(type, () => clearTimeout(holdFindTimer));
+}
+findButton.addEventListener('contextmenu', event => event.preventDefault());
+
+// A touch anywhere else closes a menu. The picture handles its own touches further down.
 document.addEventListener('pointerdown', event => {
-  if (!event.target.closest('#brush-menu, #tool-brush, #board')) closeBrushMenu();
+  if (event.target === board) return;
+  if (!event.target.closest('#brush-menu, #tool-brush')) closeBrushMenu();
+  if (!event.target.closest('#highlight-menu, #btn-find')) closeHighlightMenu();
 }, true);
 
 /* ----- painting ----- */
@@ -638,8 +721,9 @@ board.addEventListener('pointerdown', event => {
   clearTimeout(holdTimer);
   if (fingers.size === 1) {
     startPoint = lastPoint = point;
-    if (brushMenuOpen()) {
+    if (brushMenuOpen() || highlightMenuOpen()) {
       closeBrushMenu();
+      closeHighlightMenu();
       gesture = 'dismiss'; // no painting, so nothing is colored by accident
     } else if (cellAt(point) < 0) gesture = 'pan';
     else if (game.tool === 'bucket') gesture = 'bucket';
@@ -738,6 +822,8 @@ $('#btn-fill-all').onclick = () => {
 };
 $('#btn-fit').onclick = fitView;
 $('#btn-find').onclick = () => {
+  if (findHeld) { findHeld = false; return; } // that press opened the color menu
+  if (highlightMenuOpen()) return closeHighlightMenu();
   const { art, painted, selected, view } = game;
   const total = art.cells.length;
   for (let n = 0; n < total; n++) {
