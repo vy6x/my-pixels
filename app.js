@@ -410,8 +410,6 @@ function zoomLimits() {
   return [fit * 0.8, Math.max(48, fit * 3)];
 }
 
-const RING_LIMIT = 20;
-
 function requestDraw() {
   if (!frame) frame = requestAnimationFrame(draw);
 }
@@ -464,21 +462,6 @@ function draw() {
     ctx.strokeStyle = theme.line;
     ctx.lineWidth = 1;
     ctx.stroke();
-  }
-
-  // Bright modes only: ring the last few squares so they stand out even when zoomed far out.
-  if (!detailed && highlightName !== 'purple' && game.left[selected] <= RING_LIMIT) {
-    for (let i = 0; i < art.cells.length; i++) {
-      if (painted[i] || art.cells[i] !== selected) continue;
-      ctx.beginPath();
-      ctx.arc(view.x + (i % art.w + 0.5) * s, view.y + (Math.floor(i / art.w) + 0.5) * s, Math.max(11, s * 1.2), 0, Math.PI * 2);
-      ctx.lineWidth = 5;
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
-      ctx.stroke();
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = mark.near;
-      ctx.stroke();
-    }
   }
 }
 
