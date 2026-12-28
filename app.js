@@ -228,7 +228,7 @@ function arrange(list) {
   return list;
 }
 
-const HOLD_MS = 800;
+const HOLD_MS = 500;
 const EDGE = 90; // holding a picture this close to the top or bottom scrolls the gallery
 const cards = $('#cards');
 const scroller = cards.parentElement;
