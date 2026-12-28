@@ -29,7 +29,7 @@ const THEMES = {
   },
 };
 
-// Only these two small preferences use localStorage; pictures are in IndexedDB.
+// Small preferences and the gallery order use localStorage; pictures are in IndexedDB.
 function readSetting(key, fallback) {
   try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
 }
@@ -172,17 +172,17 @@ function swatch(art, color, tag = 'button') {
 
 async function openGallery() {
   stopReplay();
+  endDrag();
   game = null;
   backupFile = null;
   $('#btn-save-backup').classList.add('hidden');
   show('gallery');
   let list = [];
   try {
-    list = await dbAll();
+    list = arrange(await dbAll());
   } catch {
     alert('Could not open on-device storage. Private Browsing may be blocking it.');
   }
-  list.sort((a, b) => b.updated - a.updated);
   $('#empty').classList.toggle('hidden', list.length > 0);
 
   $('#cards').replaceChildren(...list.map(art => {
@@ -200,9 +200,159 @@ async function openGallery() {
       openGallery();
     };
     card.append(thumb, el('p', 'small', `${status} · ${art.w}×${art.h}`), open, remove);
+    card.dataset.id = art.id;
     return card;
   }));
 }
+
+/* ----- your own order: hold a picture, then drag it ----- */
+
+// The order is a list of picture ids kept beside the other preferences. The pictures are not touched.
+const isId = id => typeof id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(id);
+function savedOrder() {
+  try {
+    const ids = JSON.parse(readSetting('my-pixels-order', '[]'));
+    return Array.isArray(ids) ? ids.filter(isId) : [];
+  } catch { return []; }
+}
+const saveOrder = ids => writeSetting('my-pixels-order', JSON.stringify(ids));
+
+// Until you move a picture, the most recently used comes first. After that your order stays,
+// and new pictures go on top.
+function arrange(list) {
+  const order = savedOrder();
+  if (!order.length) return list.sort((a, b) => b.updated - a.updated);
+  const place = new Map(order.map((id, i) => [id, i]));
+  list.sort((a, b) => (place.get(a.id) ?? -1) - (place.get(b.id) ?? -1) || b.created - a.created);
+  saveOrder(list.map(a => a.id));
+  return list;
+}
+
+const HOLD_MS = 800;
+const EDGE = 90; // holding a picture this close to the top or bottom scrolls the gallery
+const cards = $('#cards');
+const scroller = cards.parentElement;
+let drag = null; // the finger on a picture; drag.lifted is set once it has been held long enough
+let droppedAt = 0;
+
+const cardIds = () => Array.from(cards.children, card => card.dataset.id);
+
+function liftCard() {
+  const rect = drag.card.getBoundingClientRect();
+  drag.lifted = true;
+  drag.grabX = drag.x - rect.left;
+  drag.grabY = drag.y - rect.top;
+  drag.before = cardIds().join();
+  drag.card.classList.add('lifted');
+  drag.frame = requestAnimationFrame(autoScroll);
+}
+
+// Keeps the held picture under the finger, without letting it leave the grid.
+function followFinger() {
+  const box = cards.getBoundingClientRect();
+  const card = drag.card;
+  const x = clamp(drag.x - drag.grabX - box.left, 0, box.width - card.offsetWidth);
+  const y = clamp(drag.y - drag.grabY - box.top, 0, box.height - card.offsetHeight);
+  card.style.translate = `${x - card.offsetLeft}px ${y - card.offsetTop}px`;
+}
+
+// Gives the held picture the place under the finger and slides the others out of the way.
+function moveCard() {
+  const box = cards.getBoundingClientRect();
+  const x = clamp(drag.x - box.left, 0, box.width - 1);
+  const y = clamp(drag.y - box.top, 0, box.height - 1);
+  const list = Array.from(cards.children);
+  const from = list.indexOf(drag.card);
+  let to = list.findIndex(c => x >= c.offsetLeft && x <= c.offsetLeft + c.offsetWidth &&
+    y >= c.offsetTop && y <= c.offsetTop + c.offsetHeight);
+  const last = list[list.length - 1];
+  // the empty space after the last picture means "put it at the end"
+  if (to < 0 && y > last.offsetTop && x > last.offsetLeft + last.offsetWidth) to = list.length - 1;
+  if (to < 0 || to === from) return;
+
+  const old = new Map(list.map(c => [c, [c.offsetLeft, c.offsetTop]]));
+  list.splice(from, 1);
+  list.splice(to, 0, drag.card);
+  // only the other pictures are moved in the page, so the touch stays attached to the held one
+  for (const c of list.slice(0, to)) cards.insertBefore(c, drag.card);
+  for (const c of list.slice(to + 1)) cards.append(c);
+  for (const c of list) {
+    if (c === drag.card) continue;
+    const [left, top] = old.get(c);
+    const dx = left - c.offsetLeft, dy = top - c.offsetTop;
+    if (dx || dy) c.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 180, easing: 'ease-out' });
+  }
+}
+
+function autoScroll() {
+  if (!drag?.lifted) return;
+  const rect = scroller.getBoundingClientRect();
+  const up = rect.top + EDGE - drag.y;
+  const down = drag.y - (rect.bottom - EDGE);
+  const step = up > 0 ? -Math.min(up, EDGE) / 6 : down > 0 ? Math.min(down, EDGE) / 6 : 0;
+  if (step) {
+    scroller.scrollTop += step;
+    moveCard();
+    followFinger();
+  }
+  drag.frame = requestAnimationFrame(autoScroll);
+}
+
+function endDrag() {
+  if (!drag) return;
+  clearTimeout(drag.timer);
+  cancelAnimationFrame(drag.frame);
+  drag.card.classList.remove('lifted');
+  drag.card.style.translate = '';
+  drag = null;
+}
+
+cards.addEventListener('touchstart', event => {
+  if (drag?.lifted) return; // other fingers are ignored while a picture is held
+  endDrag();
+  const card = event.target.closest('.card');
+  if (!card || event.touches.length !== 1 || event.target.closest('button') || cards.children.length < 2) return;
+  const touch = event.touches[0];
+  drag = { card, id: touch.identifier, x: touch.clientX, y: touch.clientY, lifted: false };
+  drag.timer = setTimeout(liftCard, HOLD_MS);
+}, { passive: true });
+
+cards.addEventListener('touchmove', event => {
+  if (!drag) return;
+  const touch = Array.from(event.changedTouches).find(t => t.identifier === drag.id);
+  if (!drag.lifted) {
+    // moving before the hold is over means you are scrolling
+    if (event.touches.length > 1 || (touch && Math.hypot(touch.clientX - drag.x, touch.clientY - drag.y) > 10)) endDrag();
+    return;
+  }
+  if (event.cancelable) event.preventDefault(); // the page must not scroll under a held picture
+  if (!touch) return;
+  drag.x = touch.clientX;
+  drag.y = touch.clientY;
+  moveCard();
+  followFinger();
+}, { passive: false });
+
+function dropCard(event) {
+  if (!drag || !Array.from(event.changedTouches).some(t => t.identifier === drag.id)) return;
+  if (drag.lifted) {
+    if (event.cancelable) event.preventDefault(); // letting go must not open the picture
+    droppedAt = Date.now();
+    const ids = cardIds();
+    if (ids.join() !== drag.before) {
+      saveOrder(ids);
+      buzz();
+    }
+  }
+  endDrag();
+}
+cards.addEventListener('touchend', dropCard, { passive: false });
+cards.addEventListener('touchcancel', dropCard);
+scroller.addEventListener('scroll', () => { if (drag && !drag.lifted) endDrag(); }, { passive: true });
+cards.addEventListener('contextmenu', event => event.preventDefault());
+cards.addEventListener('click', event => {
+  if (Date.now() - droppedAt < 400) event.stopPropagation();
+}, true);
 
 /* ================= New picture ================= */
 
@@ -1030,7 +1180,7 @@ let backupFile = null;
 $('#btn-export').onclick = async () => {
   const list = await dbAll();
   if (!list.length) return alert('There is nothing to export yet.');
-  const data = JSON.stringify({ app: 'my-pixels', version: 1, artworks: list.map(serialize) });
+  const data = JSON.stringify({ app: 'my-pixels', version: 1, artworks: list.map(serialize), order: savedOrder() });
   const day = new Date().toISOString().slice(0, 10);
   backupFile = new File([data], `my-pixels-backup-${day}.json`, { type: 'application/json' });
   $('#btn-save-backup').classList.remove('hidden');
@@ -1073,6 +1223,8 @@ $('#file-backup').onchange = async event => {
       await dbPut(art);
       count++;
     }
+    // restore your gallery order, unless this device already has one of its own
+    if (!savedOrder().length && Array.isArray(data.order)) saveOrder(data.order.filter(isId));
     await openGallery();
     alert(`Imported ${count} picture${count === 1 ? '' : 's'}.`);
   } catch {
