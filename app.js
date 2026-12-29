@@ -713,6 +713,14 @@ highlightMenu.replaceChildren(...Object.entries(HIGHLIGHT_NAMES).map(([name, lab
     game.base = pictureCanvas(game.art, game.painted, game.selected);
     requestDraw();
   };
+  // Safari on iPhone can skip the click for a tap that follows a long press,
+  // so the color is chosen as soon as the finger lifts from it.
+  button.addEventListener('touchend', event => {
+    const touch = event.changedTouches[0];
+    if (!button.contains(document.elementFromPoint(touch.clientX, touch.clientY))) return;
+    if (event.cancelable) event.preventDefault(); // so one tap cannot count twice
+    button.click();
+  });
   return button;
 }));
 
