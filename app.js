@@ -1,4 +1,4 @@
-import { quantize, luminance, floodArea, completionOrder, serialize, deserialize } from './core.js';
+import { quantize, luminance, floodArea, completionOrder, serialize, deserialize, createGif, buildMp4 } from './core.js';
 
 const $ = selector => document.querySelector(selector);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -1014,6 +1014,7 @@ function openReplay(art) {
 }
 
 function stopReplay() {
+  resetExport();
   if (replay) cancelAnimationFrame(replay.frame);
   replay = null;
 }
@@ -1239,6 +1240,319 @@ $('#file-backup').onchange = async event => {
     alert('That file is not a valid backup.');
   }
 };
+
+/* ================= Export, from the time-lapse ================= */
+
+// Everything here is made on the phone. Files leave the app only through the share menu you open.
+const EXPORT_CELLS_PER_SECOND = CELLS_PER_SECOND * 128; // the 128× speed
+const LEAD_SECONDS = 0.5; // the blank canvas at the start
+const HOLD_SECONDS = 2; // the finished picture at the end
+const exportSheet = $('#export-sheet');
+const exportPanel = $('#export-panel');
+let sheet = null; // while the export menu is open: { art, png, file, job }
+let replayToastTimer = null;
+
+const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+const scaleFor = (art, longSide) => Math.max(1, Math.floor(longSide / Math.max(art.w, art.h)));
+const stopIfCancelled = job => { if (job.cancelled) throw new Error('Cancelled'); };
+
+function replayToast(message) {
+  const node = $('#replay-toast');
+  node.textContent = message;
+  node.classList.remove('hidden');
+  clearTimeout(replayToastTimer);
+  replayToastTimer = setTimeout(() => node.classList.add('hidden'), 2500);
+}
+
+function fileName(extension) {
+  const d = new Date();
+  const two = n => String(n).padStart(2, '0');
+  return `my-pixels-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-` +
+    `${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.${extension}`;
+}
+
+// The finished picture, one canvas pixel per cell.
+function finishedPicture(art) {
+  return pictureCanvas(art, new Uint8Array(art.cells.length).fill(1));
+}
+
+function upscale(source, scale) {
+  const canvas = el('canvas');
+  canvas.width = source.width * scale;
+  canvas.height = source.height * scale;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+async function makeGif(art, job, progress) {
+  const total = art.history.length;
+  const blank = art.palette.length; // the color index after the picture's own colors
+  const background = [1, 3, 5].map(i => parseInt(theme.blank.slice(i, i + 2), 16));
+  const gif = createGif(art.w, art.h, scaleFor(art, 1200), [...art.palette, background]);
+  const cells = new Uint8Array(art.cells.length).fill(blank);
+  const step = EXPORT_CELLS_PER_SECOND / 20; // 20 frames a second
+  gif.add(cells, LEAD_SECONDS * 100);
+  for (let drawn = 0, n = 1; drawn < total; n++) {
+    for (const end = Math.min(total, drawn + step); drawn < end; drawn++) {
+      cells[art.history[drawn]] = art.cells[art.history[drawn]];
+    }
+    gif.add(cells, drawn === total ? HOLD_SECONDS * 100 : 5);
+    if (n % 8 === 0) {
+      progress(drawn / total);
+      await pause(0);
+      stopIfCancelled(job);
+    }
+  }
+  return new Blob(gif.finish(), { type: 'image/gif' });
+}
+
+// Finds the largest size and H.264 setting this device can encode.
+async function videoSetup(art) {
+  if (!window.VideoEncoder) throw new Error('This browser cannot make videos.');
+  for (const longSide of [1920, 1280]) {
+    let scale = scaleFor(art, longSide);
+    // video needs even dimensions
+    if (art.w * scale % 2 || art.h * scale % 2) scale = scale > 1 ? scale - 1 : 2;
+    const width = art.w * scale, height = art.h * scale;
+    for (const codec of ['avc1.640033', 'avc1.4d0033', 'avc1.420033', 'avc1.640028']) {
+      const config = {
+        codec, width, height, framerate: 30,
+        bitrate: Math.round(width * height * 30 * 0.12), avc: { format: 'avc' },
+      };
+      try {
+        if ((await VideoEncoder.isConfigSupported(config)).supported) return config;
+      } catch { /* try the next one */ }
+    }
+  }
+  throw new Error('This device cannot encode the video.');
+}
+
+async function makeVideo(art, job, progress) {
+  const fps = 30;
+  const config = await videoSetup(art);
+  const samples = [];
+  let description = null, colorSpace = null, failure = null;
+  const encoder = new VideoEncoder({
+    output(chunk, metadata) {
+      const decoder = metadata?.decoderConfig;
+      if (decoder?.description) {
+        const d = decoder.description;
+        description = new Uint8Array(ArrayBuffer.isView(d) ? d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength) : d.slice(0));
+        colorSpace = decoder.colorSpace?.toJSON ? decoder.colorSpace.toJSON() : decoder.colorSpace;
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      samples.push({ data, key: chunk.type === 'key', frame: Math.round(chunk.timestamp * fps / 1e6) });
+    },
+    error(error) { failure = error; },
+  });
+
+  try {
+    encoder.configure(config);
+    const base = el('canvas');
+    base.width = art.w;
+    base.height = art.h;
+    const paint = base.getContext('2d');
+    paint.fillStyle = theme.blank;
+    paint.fillRect(0, 0, art.w, art.h);
+    const frame = el('canvas');
+    frame.width = config.width;
+    frame.height = config.height;
+    const ctx = frame.getContext('2d', { alpha: false });
+    ctx.imageSmoothingEnabled = false;
+
+    const total = art.history.length;
+    const lead = Math.round(LEAD_SECONDS * fps);
+    const frames = lead + Math.ceil(total * fps / EXPORT_CELLS_PER_SECOND) + HOLD_SECONDS * fps;
+    let drawn = 0;
+    for (let n = 0; n < frames; n++) {
+      const target = Math.max(0, Math.min(total, Math.floor((n - lead + 1) * EXPORT_CELLS_PER_SECOND / fps)));
+      for (; drawn < target; drawn++) {
+        const i = art.history[drawn];
+        paint.fillStyle = rgb(art.palette[art.cells[i]]);
+        paint.fillRect(i % art.w, Math.floor(i / art.w), 1, 1);
+      }
+      ctx.drawImage(base, 0, 0, config.width, config.height);
+      const picture = new VideoFrame(frame, { timestamp: Math.round(n * 1e6 / fps), duration: Math.round(1e6 / fps) });
+      encoder.encode(picture, { keyFrame: n % (fps * 2) === 0 });
+      picture.close();
+      // do not get too far ahead of the encoder
+      while (encoder.encodeQueueSize > 6 && !failure) {
+        await pause(4);
+        stopIfCancelled(job);
+      }
+      if (failure) throw failure;
+      if (n % 10 === 0) {
+        progress(n / frames);
+        await pause(0);
+        stopIfCancelled(job);
+      }
+    }
+    await encoder.flush();
+    if (failure) throw failure;
+  } finally {
+    if (encoder.state !== 'closed') encoder.close();
+  }
+  if (!description || !samples.length) throw new Error('The encoder returned nothing.');
+  const parts = buildMp4({ width: config.width, height: config.height, fps, config: description, colorSpace, samples });
+  return new Blob(parts, { type: 'video/mp4' });
+}
+
+/* ----- the export menu ----- */
+
+function showPanel(name) {
+  // keep the menu's height for the other views, so the picture does not jump
+  const height = $('#export-menu').offsetHeight;
+  if (height) for (const id of ['progress', 'ready']) $(`#export-${id}`).style.minHeight = `${height}px`;
+  for (const id of ['menu', 'progress', 'ready']) $(`#export-${id}`).classList.toggle('hidden', id !== name);
+}
+
+function showReady(title, note, canSave) {
+  $('#ready-title').textContent = title;
+  $('#ready-note').textContent = note;
+  $('#export-save').classList.toggle('hidden', !canSave);
+  showPanel('ready');
+}
+
+function openExport() {
+  if (!replay || sheet) return;
+  cancelAnimationFrame(replay.frame); // the time-lapse waits where it is
+  const art = replay.art;
+  const picture = finishedPicture(art);
+  const preview = $('#export-preview');
+  preview.width = art.w;
+  preview.height = art.h;
+  preview.getContext('2d').drawImage(picture, 0, 0);
+
+  const opened = sheet = { art, png: null, file: null, job: null };
+  // prepared now, so that the share menu can open straight from your tap
+  $('#export-image').disabled = true;
+  upscale(picture, scaleFor(art, 2400)).toBlob(blob => {
+    if (!blob || sheet !== opened) return;
+    opened.png = new File([blob], fileName('png'), { type: 'image/png' });
+    $('#export-image').disabled = false;
+  }, 'image/png');
+
+  const seconds = Math.round(LEAD_SECONDS + art.history.length / EXPORT_CELLS_PER_SECOND + HOLD_SECONDS);
+  $('#video-note').textContent = `MP4 · 128× · ${seconds} seconds`;
+  showPanel('menu');
+  exportSheet.classList.remove('hidden');
+}
+
+function resetExport() {
+  if (sheet?.job) sheet.job.cancelled = true;
+  sheet = null;
+  exportPanel.style.translate = '';
+  exportSheet.classList.add('hidden');
+}
+
+function closeExport() {
+  if (!sheet) return;
+  resetExport();
+  if (!replay) return;
+  replay.time = 0; // carry on without jumping ahead
+  replay.frame = requestAnimationFrame(tick);
+}
+
+async function shareFile(file) {
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return;
+    } catch (error) {
+      if (error.name === 'AbortError' || error.name === 'InvalidStateError') return;
+    }
+  }
+  downloadFile(file);
+}
+
+async function makeAnimation(kind) {
+  const current = sheet;
+  if (!current || current.job) return;
+  const job = current.job = { cancelled: false };
+  const name = kind === 'video' ? 'video' : 'GIF';
+  const progress = done => {
+    if (job.cancelled) return;
+    $('#export-status').textContent = `Making your ${name}… ${Math.floor(done * 100)}%`;
+    $('#export-bar i').style.width = `${done * 100}%`;
+  };
+  progress(0);
+  showPanel('progress');
+  const lock = navigator.wakeLock?.request('screen').catch(() => null); // keep the screen on
+  try {
+    const blob = await (kind === 'video' ? makeVideo : makeGif)(current.art, job, progress);
+    if (job.cancelled) return;
+    current.file = new File([blob], fileName(kind === 'video' ? 'mp4' : 'gif'), { type: blob.type });
+    const size = blob.size < 1e6 ? `${Math.ceil(blob.size / 1000)} KB` : `${(blob.size / 1e6).toFixed(1)} MB`;
+    showReady(`${kind === 'video' ? 'Video' : 'GIF'} ready · ${size}`,
+      `Tap the button, then choose “Save ${kind === 'video' ? 'Video' : 'Image'}”.`, true);
+  } catch (error) {
+    if (!job.cancelled) showReady(`Could not make the ${name}`, error.message || String(error), false);
+  } finally {
+    if (current.job === job) current.job = null;
+    lock?.then(held => held?.release());
+  }
+}
+
+async function copyAndDraw() {
+  const current = sheet;
+  if (!current || current.copying) return;
+  current.copying = true;
+  const { w, h, palette, cells } = current.art;
+  const now = Date.now();
+  try {
+    await dbPut({
+      id: crypto.randomUUID(), created: now, updated: now, w, h,
+      palette: palette.map(color => color.slice()), cells: cells.slice(), history: new Uint32Array(0),
+    });
+  } catch {
+    current.copying = false;
+    if (sheet === current) showReady('Could not add the drawing', 'Check the free space on your phone.', false);
+    return;
+  }
+  if (sheet === current) closeExport();
+  replayToast('New drawing added to Gallery');
+}
+
+$('#btn-export-art').onclick = openExport;
+$('#export-close').onclick = closeExport;
+$('#export-image').onclick = () => sheet?.png && shareFile(sheet.png);
+$('#export-video').onclick = () => makeAnimation('video');
+$('#export-gif').onclick = () => makeAnimation('gif');
+$('#export-copy').onclick = copyAndDraw;
+$('#export-save').onclick = () => sheet?.file && shareFile(sheet.file);
+$('#export-back').onclick = () => showPanel('menu');
+$('#export-cancel').onclick = () => {
+  if (sheet?.job) {
+    sheet.job.cancelled = true;
+    sheet.job = null;
+  }
+  showPanel('menu');
+};
+// tapping the picture area or swiping down closes it, unless something is being made
+$('#export-area').onclick = event => {
+  if (event.target.id !== 'export-close' && !sheet?.job) closeExport();
+};
+let swipeFrom = null, swipeBy = 0;
+exportSheet.addEventListener('touchstart', event => {
+  swipeFrom = event.touches.length === 1 && !sheet?.job ? event.touches[0].clientY : null;
+  swipeBy = 0;
+}, { passive: true });
+exportSheet.addEventListener('touchmove', event => {
+  if (swipeFrom === null) return;
+  swipeBy = Math.max(0, event.touches[0].clientY - swipeFrom);
+  exportPanel.style.translate = `0 ${swipeBy}px`;
+}, { passive: true });
+for (const type of ['touchend', 'touchcancel']) {
+  exportSheet.addEventListener(type, () => {
+    exportPanel.style.translate = '';
+    if (swipeFrom !== null && swipeBy > 80) closeExport();
+    swipeFrom = null;
+    swipeBy = 0;
+  });
+}
 
 /* ================= Start ================= */
 

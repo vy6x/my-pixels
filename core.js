@@ -207,3 +207,183 @@ export function deserialize(o) {
     palette: o.palette.map(c => c.slice()), cells, history,
   };
 }
+
+/* ---------- Export: GIF ---------- */
+
+// A looping GIF of a picture that changes cell by cell. `colors` holds up to 255 [r, g, b] entries
+// and each cell is drawn as a scale × scale block. A frame stores only the area that changed.
+export function createGif(w, h, scale, colors) {
+  const width = w * scale, height = h * scale;
+  const KEEP = 255; // transparent: leave what the previous frame drew
+  const two = v => [v & 255, v >> 8];
+  const palette = new Uint8Array(768);
+  colors.forEach((c, i) => palette.set(c, i * 3));
+  const parts = [
+    Uint8Array.from([71, 73, 70, 56, 57, 97, ...two(width), ...two(height), 0xf7, 0, 0]), // "GIF89a"
+    palette,
+    // "NETSCAPE2.0": repeat forever
+    Uint8Array.from([0x21, 0xff, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0]),
+  ];
+  const codes = new Int16Array(4096 * 256); // (code so far, next color) -> longer code
+  const used = [];
+  let previous = null;
+
+  // LZW compression, as the GIF format requires it.
+  function compress(rows, repeat) {
+    const out = [];
+    let buffer = 0, bits = 0, size = 9, next = 258, prefix = -1;
+    const emit = code => {
+      buffer |= code << bits;
+      bits += size;
+      while (bits >= 8) { out.push(buffer & 255); buffer >>>= 8; bits -= 8; }
+    };
+    const reset = () => {
+      for (const key of used) codes[key] = 0;
+      used.length = 0;
+      size = 9;
+      next = 258;
+    };
+    emit(256);
+    for (const row of rows) {
+      for (let r = 0; r < repeat; r++) {
+        for (let x = 0; x < row.length; x++) {
+          const color = row[x];
+          if (prefix < 0) { prefix = color; continue; }
+          const key = prefix << 8 | color;
+          if (codes[key]) { prefix = codes[key]; continue; }
+          emit(prefix);
+          if (next === 4096) {
+            emit(256);
+            reset();
+          } else {
+            if (next >= 1 << size) size++;
+            codes[key] = next++;
+            used.push(key);
+          }
+          prefix = color;
+        }
+      }
+    }
+    emit(prefix);
+    emit(257);
+    if (bits) out.push(buffer & 255);
+    reset();
+
+    const blocks = new Uint8Array(1 + out.length + Math.ceil(out.length / 255) + 1);
+    blocks[0] = 8;
+    let at = 1;
+    for (let i = 0; i < out.length; i += 255) {
+      const chunk = out.slice(i, i + 255);
+      blocks[at++] = chunk.length;
+      blocks.set(chunk, at);
+      at += chunk.length;
+    }
+    return blocks;
+  }
+
+  return {
+    // `cells` holds one color index per cell; `delay` is in hundredths of a second.
+    add(cells, delay) {
+      let left = 0, top = 0, right = w - 1, bottom = h - 1;
+      if (previous) {
+        left = w; top = h; right = -1; bottom = -1;
+        for (let i = 0; i < cells.length; i++) {
+          if (cells[i] === previous[i]) continue;
+          const x = i % w, y = (i - x) / w;
+          if (x < left) left = x;
+          if (x > right) right = x;
+          if (y < top) top = y;
+          if (y > bottom) bottom = y;
+        }
+        if (right < 0) left = top = right = bottom = 0;
+      }
+      const rows = [];
+      for (let y = top; y <= bottom; y++) {
+        const row = new Uint8Array((right - left + 1) * scale);
+        for (let x = left; x <= right; x++) {
+          const i = y * w + x;
+          const color = previous && previous[i] === cells[i] ? KEEP : cells[i];
+          row.fill(color, (x - left) * scale, (x - left + 1) * scale);
+        }
+        rows.push(row);
+      }
+      parts.push(
+        Uint8Array.from([0x21, 0xf9, 4, 5, ...two(delay), KEEP, 0,
+          0x2c, ...two(left * scale), ...two(top * scale),
+          ...two((right - left + 1) * scale), ...two((bottom - top + 1) * scale), 0]),
+        compress(rows, scale),
+      );
+      previous = cells.slice();
+    },
+    finish() {
+      return [...parts, Uint8Array.of(0x3b)];
+    },
+  };
+}
+
+/* ---------- Export: MP4 ---------- */
+
+const join = items => {
+  const out = new Uint8Array(items.reduce((n, item) => n + item.length, 0));
+  let at = 0;
+  for (const item of items) { out.set(item, at); at += item.length; }
+  return out;
+};
+const u16 = (...values) => Uint8Array.from(values.flatMap(v => [v >> 8 & 255, v & 255]));
+const u32 = (...values) => Uint8Array.from(values.flatMap(v => [v >>> 24 & 255, v >>> 16 & 255, v >>> 8 & 255, v & 255]));
+const ascii = text => Uint8Array.from(text, ch => ch.charCodeAt(0));
+const box = (type, ...items) => {
+  const body = join(items);
+  return join([u32(body.length + 8), ascii(type), body]);
+};
+const fullBox = (type, version, flags, ...items) => box(type, u32(version * 0x1000000 + flags), ...items);
+
+// Color description codes from the video standards.
+const PRIMARIES = { bt709: 1, bt470bg: 5, smpte170m: 6 };
+const TRANSFER = { bt709: 1, smpte170m: 6, 'iec61966-2-1': 13 };
+const MATRIX = { rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6 };
+
+// Wraps H.264 frames from the phone's video encoder in an MP4 file.
+// `samples` are in the order the encoder produced them: { data, key, frame }.
+export function buildMp4({ width, height, fps, config, colorSpace, samples }) {
+  const scale = fps * 1000; // time units per second; every frame lasts 1000 units
+  const duration = samples.length * 1000;
+  const identity = u32(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
+  const offsets = samples.map((s, i) => (s.frame - i) * 1000); // display time minus decode time
+  const keys = samples.flatMap((s, i) => (s.key ? [i + 1] : []));
+
+  let color = [];
+  const c = colorSpace || {};
+  if (c.primaries in PRIMARIES && c.transfer in TRANSFER && c.matrix in MATRIX) {
+    color = [box('colr', ascii('nclx'), u16(PRIMARIES[c.primaries], TRANSFER[c.transfer], MATRIX[c.matrix]),
+      Uint8Array.of(c.fullRange ? 0x80 : 0))];
+  }
+  const entry = box('avc1',
+    new Uint8Array(6), u16(1), new Uint8Array(16), u16(width, height), u32(0x480000, 0x480000, 0),
+    u16(1), new Uint8Array(32), u16(24, 0xffff), box('avcC', config), ...color);
+
+  const movie = start => box('moov',
+    fullBox('mvhd', 0, 0, u32(0, 0, scale, duration, 0x10000), u16(0x100, 0), u32(0, 0), identity, new Uint8Array(24), u32(2)),
+    box('trak',
+      fullBox('tkhd', 0, 3, u32(0, 0, 1, 0, duration, 0, 0), u16(0, 0, 0, 0), identity, u32(width * 0x10000, height * 0x10000)),
+      box('mdia',
+        fullBox('mdhd', 0, 0, u32(0, 0, scale, duration), u16(0x55c4, 0)),
+        fullBox('hdlr', 0, 0, u32(0), ascii('vide'), u32(0, 0, 0), ascii('VideoHandler\0')),
+        box('minf',
+          fullBox('vmhd', 0, 1, u16(0, 0, 0, 0)),
+          box('dinf', fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1))),
+          box('stbl',
+            fullBox('stsd', 0, 0, u32(1), entry),
+            fullBox('stts', 0, 0, u32(1, samples.length, 1000)),
+            ...(offsets.some(o => o) ? [fullBox('ctts', 1, 0, u32(samples.length), u32(...offsets.flatMap(o => [1, o])))] : []),
+            fullBox('stss', 0, 0, u32(keys.length), u32(...keys)),
+            fullBox('stsc', 0, 0, u32(1, 1, samples.length, 1)),
+            fullBox('stsz', 0, 0, u32(0, samples.length), u32(...samples.map(s => s.data.length))),
+            fullBox('stco', 0, 0, u32(1, start)))))));
+
+  const type = box('ftyp', ascii('isom'), u32(512), ascii('isomiso2avc1mp41'));
+  // the frame data comes after the index, so build the index once just to measure it
+  const start = type.length + movie(0).length + 8;
+  const bytes = samples.reduce((n, s) => n + s.data.length, 0);
+  return [type, movie(start), u32(bytes + 8), ascii('mdat'), ...samples.map(s => s.data)];
+}

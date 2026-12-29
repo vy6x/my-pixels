@@ -39,7 +39,7 @@
       <label class="button">Import backup<input id="file-backup" type="file" accept=".json,application/json" class="vh"></label>
       <p class="small">Your photos and progress stay on this device.</p>
       <p id="offline-note" class="small"></p>
-      <p class="small">Version 11</p>
+      <p class="small">Version 12</p>
     </div>
   </div>
 </section>
@@ -101,7 +101,7 @@
   <header>
     <button id="replay-back">‹ Gallery</button>
     <h2>Time-lapse</h2>
-    <span class="spacer"></span>
+    <span class="spacer"><button id="btn-export-art">Export</button></span>
   </header>
   <div class="stage"><canvas id="replay-canvas"></canvas></div>
   <input id="seek" type="range" min="0" value="0" aria-label="Replay position">
@@ -113,6 +113,50 @@
   <div id="speeds" class="segmented"></div>
   <p class="small">Colors in the order you finished them</p>
   <div id="order"></div>
+  <p id="replay-toast" class="hidden" role="status"></p>
+  <div id="export-sheet" class="hidden" role="dialog" aria-modal="true" aria-label="Export">
+    <div id="export-area">
+      <canvas id="export-preview" aria-label="Your picture"></canvas>
+      <button id="export-close" aria-label="Close">✕</button>
+    </div>
+    <div id="export-panel">
+      <div class="handle"></div>
+      <div id="export-menu">
+        <div class="group">
+          <button class="option" id="export-image">
+            <span><b>Save Image</b><small>PNG · full quality</small></span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 18l5-5 4 4 3-3 4 4"/></svg>
+          </button>
+          <button class="option" id="export-video">
+            <span><b>Export Video</b><small id="video-note">MP4 · 128×</small></span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z"/></svg>
+          </button>
+          <button class="option" id="export-gif">
+            <span><b>Export GIF</b><small>128× · repeats forever</small></span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11V9a3 3 0 0 1 3-3h12"/><path d="M16 3l3 3-3 3"/><path d="M20 13v2a3 3 0 0 1-3 3H5"/><path d="M8 21l-3-3 3-3"/></svg>
+          </button>
+        </div>
+        <div class="group">
+          <button class="option" id="export-copy">
+            <span><b>Copy &amp; Draw</b><small>Add a blank copy to the Gallery</small></span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 4.5A2 2 0 0 0 14 3H6a3 3 0 0 0-3 3v8a2 2 0 0 0 1.5 2"/><path d="M14.5 11.5v6M11.5 14.5h6"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="export-progress" class="hidden">
+        <p id="export-status" role="status"></p>
+        <div id="export-bar"><i></i></div>
+        <p class="small">Keep the app open until it finishes.</p>
+        <button id="export-cancel" class="big">Cancel</button>
+      </div>
+      <div id="export-ready" class="hidden">
+        <p id="ready-title" role="status"></p>
+        <p id="ready-note" class="small"></p>
+        <button id="export-save" class="primary big">Save to Photos</button>
+        <button id="export-back" class="big">Back</button>
+      </div>
+    </div>
+  </div>
 </section>
 
 <script type="module" src="app.js"></script>
